@@ -1,0 +1,6 @@
+.env
+state/
+downloads/
+logs/
+node_modules/
+CLAUDE.md

@@ -1,0 +1,14 @@
+{
+  "name": "lunchsync",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "sync": "node sync.js",
+    "sync:headless": "HEADLESS=true node sync.js",
+    "postinstall": "npx playwright install"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "playwright": "^1.44.0"
+  }
+}
