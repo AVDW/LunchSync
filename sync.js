@@ -19,7 +19,6 @@ const LM_API       = 'https://dev.lunchmoney.app/v1';
 const STATE_DIR    = './state';
 const DL_DIR       = './downloads';
 const LAST_SYNC    = `${STATE_DIR}/last_sync.json`;
-const BROWSER_DATA = `${STATE_DIR}/browser_data`;
 const OVERLAP_DAYS = 5;     // re-fetch this many extra days to catch delayed postings
 const HEADLESS     = MANUAL_LOGIN ? false : process.env.HEADLESS === 'true';
 
@@ -56,9 +55,9 @@ function getSinceDate() {
     d.setDate(d.getDate() - OVERLAP_DAYS);
     return d.toISOString().slice(0, 10);
   }
-  // First run: go back 90 days
+  // First run: go back 3 months
   const d = new Date();
-  d.setDate(d.getDate() - 90);
+  d.setMonth(d.getMonth() - 3);
   return d.toISOString().slice(0, 10);
 }
 
@@ -225,6 +224,7 @@ async function login(page) {
     console.log('\n⚠  Bank credentials not in .env — log in manually in the browser.');
     console.log('   Waiting up to 5 minutes...\n');
     await page.waitForSelector('.account-list-wrapper', { timeout: 300_000 });
+    await page.waitForTimeout(3_000);
   } else {
     await page.fill('input[name="customerNumber"], #customerNumber', COMMBANK_CUSTOMER_NUMBER);
     await page.fill('input[type="password"]', COMMBANK_PASSWORD);
@@ -233,6 +233,7 @@ async function login(page) {
     console.log('\n⚠  If a NetCode prompt appears, approve it in the CommBank app now.');
     console.log('   Waiting up to 90 seconds...\n');
     await page.waitForSelector('.account-list-wrapper', { timeout: 90_000 });
+    await page.waitForTimeout(3_000);
   }
 
   console.log('✓  Logged in — session saved for future runs\n');
@@ -243,6 +244,12 @@ async function tryClick(page, selectors, timeout = 3_000) {
     try { await page.click(sel, { timeout }); return true; } catch { /* try next */ }
   }
   return false;
+}
+
+async function goHome(page) {
+  await page.click('a[href*="Portfolio/Home/Home.aspx"]');
+  await page.waitForLoadState('networkidle');
+  await page.waitForTimeout(3_000);
 }
 
 async function tryFill(page, selectors, value, timeout = 3_000) {
@@ -282,7 +289,18 @@ async function exportAccountCsv(page, accountName, since) {
 
   await page.waitForLoadState('networkidle');
 
-  // Detect UI type: transaction account (React) vs credit card (ASP.NET)
+  // Mortgage/loan accounts need an extra click to reach transaction history.
+  // Wait for page to fully render before checking — mortgage details load async.
+  try {
+    await page.locator('#lnk-transactions-viewAll').waitFor({ state: 'visible', timeout: 6_000 });
+    await page.click('#lnk-transactions-viewAll');
+    await page.waitForLoadState('load');
+    await page.waitForLoadState('networkidle');
+  } catch {
+    // Not a mortgage account — continue
+  }
+
+  // Detect UI type: transaction account (React) vs credit card/mortgage (ASP.NET)
   const isCreditCard = await page.locator('#cba_advanced_search_trigger').isVisible({ timeout: 4_000 }).catch(() => false);
 
   let download;
@@ -296,13 +314,24 @@ async function exportAccountCsv(page, accountName, since) {
     // Select date range preset
     await page.selectOption('#ctl00_BodyPlaceHolder_ddlDateRange_field', getDateRangeValue(since));
 
-    // Search — ASP.NET postback, wait for page to fully reload
+    // Search — ASP.NET postback, wait for results or "no transactions" message
     await page.click('#ctl00_BodyPlaceHolder_lbSearch');
     await page.waitForLoadState('load');
     await page.waitForLoadState('networkidle');
 
-    // Open export panel (use visible locator — page has duplicate .icon-export elements)
-    await page.locator('a.icon-export:visible').click({ timeout: 10_000 });
+    const gotResults = await Promise.race([
+      page.locator('.export:not(.hidden) a.icon-export').waitFor({ state: 'visible', timeout: 15_000 }).then(() => true),
+      page.locator('.divResultsMessage:not(.hidden)').waitFor({ state: 'visible', timeout: 15_000 }).then(() => false),
+    ]).catch(() => false);
+
+    if (!gotResults) {
+      console.log('  → No transactions in this date range');
+      await goHome(page);
+      return null;
+    }
+
+    // Open export panel
+    await page.locator('.export:not(.hidden) a.icon-export').click({ timeout: 6_000 });
     await page.waitForSelector('#ctl00_CustomFooterContentPlaceHolder_ddlExportType1_field', { timeout: 6_000 });
 
     // Select CSV format
@@ -316,7 +345,7 @@ async function exportAccountCsv(page, accountName, since) {
       ]);
     } catch {
       console.warn('  ⚠ Download did not start — credit card export may have changed');
-      await page.goBack();
+      await goHome(page);
       return null;
     }
   } else {
@@ -330,6 +359,19 @@ async function exportAccountCsv(page, accountName, since) {
 
     await page.click('#date-filter-modal-submit-btn');
     await page.waitForLoadState('networkidle');
+    await page.waitForTimeout(2_000);
+
+    // Wait for either export button or zero-results message
+    const hasTransactions = await Promise.race([
+      page.locator('#export-link').waitFor({ state: 'visible', timeout: 15_000 }).then(() => true),
+      page.locator('.transaction-list-top strong:has-text("0 transactions found")').waitFor({ state: 'visible', timeout: 15_000 }).then(() => false),
+    ]).catch(() => false);
+
+    if (!hasTransactions) {
+      console.log('  → No transactions in this date range');
+      await goHome(page);
+      return null;
+    }
 
     await page.click('#export-link', { timeout: 6_000 });
     await page.waitForSelector('label[for="export-format-type-CSV"]', { timeout: 6_000 });
@@ -343,7 +385,7 @@ async function exportAccountCsv(page, accountName, since) {
       ]);
     } catch {
       console.warn('  ⚠ Download did not start — export modal may have changed');
-      await page.goBack();
+      await goHome(page);
       return null;
     }
   }
@@ -353,8 +395,7 @@ async function exportAccountCsv(page, accountName, since) {
   const content = readFileSync(filePath, 'utf8');
   unlinkSync(filePath);
 
-  await page.goBack();
-  await page.waitForLoadState('networkidle');
+  await goHome(page);
 
   return content;
 }
@@ -371,21 +412,24 @@ async function main() {
   const mode  = HEADLESS ? 'headless' : 'headful';
   console.log(`\nLunchSync — syncing since ${since} (${mode})\n`);
 
-  const browser = await chromium.launchPersistentContext(BROWSER_DATA, {
+  // Ephemeral, in-memory browser — no profile is written to disk, so no bank
+  // session, cookies, or saved-login data survive the run. CommBank ties auth
+  // to session cookies that die on browser close anyway, so persisting bought
+  // nothing but leftover crumbs. Every run logs in fresh.
+  const browser = await chromium.launch({
     headless: HEADLESS,
     args: ['--disable-blink-features=AutomationControlled'],
   });
 
-  const page = browser.pages()[0] ?? await browser.newPage();
+  const context = await browser.newContext({ acceptDownloads: true });
+  const page = await context.newPage();
 
   try {
     await page.goto('https://www.netbank.com.au/');
     await page.waitForLoadState('networkidle');
 
+    // Fresh context every run, so this is effectively always a login.
     if (!await isLoggedIn(page)) {
-      if (HEADLESS) {
-        throw new Error('Session expired — run "npm run sync" (headful) to re-authenticate');
-      }
       await login(page);
     } else {
       console.log('✓  Session active\n');
@@ -414,7 +458,11 @@ async function main() {
     console.error('\n✗  Sync failed:', err.message);
     process.exit(1);
   } finally {
-    await browser.close();
+    if (HEADLESS) {
+      await browser.close();
+    } else {
+      console.log('Browser left open — close it manually when done.');
+    }
   }
 }
 
