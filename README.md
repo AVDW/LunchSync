@@ -95,6 +95,12 @@ A browser window will open. If you saved your password, it'll log in and you may
 ```bash
 npm run sync:headless
 ```
+
+**Want to look before you leap?** Run a dry run. It logs in and reads your transactions exactly like a real sync, but instead of sending anything to Lunch Money it just prints the first few so you can sanity-check the amounts and signs (money out should show as a positive "debit", money in as a negative "credit"). Nothing is sent, nothing is saved.
+
+```bash
+npm run sync:dryrun
+```
 ---
 
 ## "Do I have to log in every time?"
@@ -115,7 +121,7 @@ It's a script poking at a bank website and bank websites change their layout som
 
 1. Run the visible version (`npm run sync`) and watch what the browser does, you'll usually spot where it got stuck.
 2. The error messages try to be helpful and tell you what to check (wrong account name, login expired, etc).
-3. If amounts ever show up backwards (money in looks like money out), it's a known one-line fix, open an issue and I'm sure some help will come your way.
+3. If amounts ever show up backwards (money in looks like money out), do a `npm run sync:dryrun` first to confirm the signs, then open an issue — the sign conversion lives in one spot (`toV2Amount` in `transform.js`) and is covered by tests, so it's an easy fix.
 
 ---
 

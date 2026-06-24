@@ -5,6 +5,8 @@
   "scripts": {
     "sync": "node sync.js",
     "sync:headless": "HEADLESS=true node sync.js",
+    "sync:dryrun": "node sync.js --dry-run",
+    "test": "node --test",
     "postinstall": "npx playwright install"
   },
   "dependencies": {

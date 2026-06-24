@@ -1,6 +1,7 @@
 import { chromium } from 'playwright';
 import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync } from 'fs';
 import 'dotenv/config';
+import { parseCommBankCsv, toAusDate } from './transform.js';
 
 const { COMMBANK_CUSTOMER_NUMBER, COMMBANK_PASSWORD, LUNCHMONEY_API_KEY } = process.env;
 
@@ -15,12 +16,17 @@ const MANUAL_LOGIN = !COMMBANK_CUSTOMER_NUMBER || !COMMBANK_PASSWORD;
 // Config
 // ─────────────────────────────────────────────────────────────────────────────
 
-const LM_API       = 'https://dev.lunchmoney.app/v1';
+const LM_API       = 'https://api.lunchmoney.dev/v2';
 const STATE_DIR    = './state';
 const DL_DIR       = './downloads';
 const LAST_SYNC    = `${STATE_DIR}/last_sync.json`;
 const OVERLAP_DAYS = 5;     // re-fetch this many extra days to catch delayed postings
 const HEADLESS     = MANUAL_LOGIN ? false : process.env.HEADLESS === 'true';
+
+// Dry run: parse + sign the transactions and print a preview, but send nothing
+// and do not advance the sync date. Trigger with `--dry-run` (npm run sync:dryrun).
+const DRY_RUN       = process.argv.includes('--dry-run');
+const PREVIEW_LIMIT = Number(process.env.DRYRUN_LIMIT) || 10;
 
 /**
  * Accounts loaded from LUNCHSYNC_ACCOUNTS in .env.
@@ -66,19 +72,6 @@ function saveSyncTime() {
   writeFileSync(LAST_SYNC, JSON.stringify({ lastSync: new Date().toISOString() }));
 }
 
-// DD/MM/YYYY → YYYY-MM-DD
-function parseAusDate(str) {
-  const [d, m, y] = str.split('/');
-  if (!d || !m || !y) return null;
-  return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
-}
-
-// YYYY-MM-DD → DD/MM/YYYY
-function toAusDate(iso) {
-  const [y, m, d] = iso.split('-');
-  return `${d}/${m}/${y}`;
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Lunch Money API
 // ─────────────────────────────────────────────────────────────────────────────
@@ -88,118 +81,41 @@ const lmHeaders = {
   'Content-Type': 'application/json',
 };
 
-async function getExistingExternalIds(assetId, since) {
-  const params = new URLSearchParams({
-    asset_id: String(assetId),
-    start_date: since,
-    end_date: new Date().toISOString().slice(0, 10),
-  });
-  const res = await fetch(`${LM_API}/transactions?${params}`, { headers: lmHeaders });
-  if (!res.ok) throw new Error(`LM API error ${res.status}: ${await res.text()}`);
-  const { transactions = [] } = await res.json();
-  return new Set(transactions.map(t => t.external_id).filter(Boolean));
-}
-
 async function pushTransactions(transactions) {
   if (!transactions.length) return;
+  // v2 deduplicates on (external_id, manual_account_id) server-side, so we can
+  // safely re-send overlapping days — existing transactions come back in
+  // `skipped_duplicates` instead of being inserted again.
   const res = await fetch(`${LM_API}/transactions`, {
     method: 'POST',
     headers: lmHeaders,
     body: JSON.stringify({
       transactions,
       apply_rules: true,
-      check_for_recurring: true,
-      debit_as_negative: false,
     }),
   });
   if (!res.ok) throw new Error(`LM API error ${res.status}: ${await res.text()}`);
   const result = await res.json();
-  const inserted = result.ids?.length ?? 0;
-  console.log(`  → Pushed ${transactions.length}, inserted ${inserted} new`);
-  if (result.errors?.length) console.warn('  ⚠ Errors:', result.errors);
+  const inserted = result.transactions?.length ?? 0;
+  const skipped  = result.skipped_duplicates?.length ?? 0;
+  console.log(`  → Sent ${transactions.length}, inserted ${inserted} new` +
+              (skipped ? `, skipped ${skipped} already-imported` : ''));
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// CSV parsing
-// ─────────────────────────────────────────────────────────────────────────────
-
-// Parse a CSV line respecting quoted fields (RFC 4180)
-function parseCsvLine(line) {
-  const fields = [];
-  let i = 0;
-  while (i < line.length) {
-    if (line[i] === '"') {
-      let field = '';
-      i++; // skip opening quote
-      while (i < line.length) {
-        if (line[i] === '"' && line[i + 1] === '"') {
-          field += '"';
-          i += 2;
-        } else if (line[i] === '"') {
-          i++; // skip closing quote
-          break;
-        } else {
-          field += line[i];
-          i++;
-        }
-      }
-      fields.push(field);
-      if (line[i] === ',') i++; // skip delimiter
-    } else {
-      const next = line.indexOf(',', i);
-      if (next === -1) {
-        fields.push(line.slice(i).trim());
-        break;
-      }
-      fields.push(line.slice(i, next).trim());
-      i = next + 1;
-    }
+// Print the first `limit` parsed transactions with their FINAL v2-signed amounts,
+// so the sign convention can be eyeballed before a live import. Positive = debit
+// (money out), negative = credit (money in).
+function previewTransactions(transactions, limit) {
+  if (!transactions.length) { console.log('  (no transactions parsed)'); return; }
+  console.log(`  ${'DATE'.padEnd(11)}${'V2 AMOUNT'.padStart(13)}  KIND    PAYEE`);
+  for (const t of transactions.slice(0, limit)) {
+    const amt  = Number(t.amount);
+    const kind = amt >= 0 ? 'debit ' : 'credit';
+    console.log(`  ${t.date.padEnd(11)}${amt.toFixed(2).padStart(13)}  ${kind}  ${t.payee}`);
   }
-  return fields;
-}
-//
-// CommBank CSV columns: Date, Amount, Description, Balance
-//   - Dates: DD/MM/YYYY
-//   - Transaction accounts: negative amount = money in (credit)
-//   - Credit card:          negative amount = money in (payment/refund)
-//
-// If amounts appear inverted in Lunch Money after first import, flip the
-// `amount: String(Math.abs(amount))` line to use `amount` directly.
-
-function parseCommBankCsv(content, assetId, existingIds) {
-  const lines = content.replace(/^\uFEFF/, '').trim().split('\n');  // strip BOM
-  const transactions = [];
-  const idCounts = new Map();
-
-  for (const line of lines) {
-    const cols = parseCsvLine(line);
-    if (cols.length < 3 || !cols[0] || cols[0].toLowerCase() === 'date') continue;
-
-    const [dateStr, amountStr, description] = cols;
-    const date = parseAusDate(dateStr);
-    if (!date) continue;
-
-    const amount = parseFloat(amountStr.replace(/,/g, ''));
-    if (isNaN(amount)) continue;
-
-    // Disambiguate duplicate keys (e.g. two coffees at same cafe on same day)
-    const baseKey = `cba-${assetId}-${date}-${amount}-${description.slice(0, 30)}`;
-    const count = (idCounts.get(baseKey) ?? 0) + 1;
-    idCounts.set(baseKey, count);
-    const externalId = count > 1 ? `${baseKey}-${count}` : baseKey;
-    if (existingIds.has(externalId)) continue;
-
-    transactions.push({
-      date,
-      amount: String(amount),
-      payee: description,
-      asset_id: assetId,
-      status: 'cleared',
-      external_id: externalId,
-    });
+  if (transactions.length > limit) {
+    console.log(`  … and ${transactions.length - limit} more (showing first ${limit} of ${transactions.length})`);
   }
-
-  return transactions;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -411,6 +327,7 @@ async function main() {
   const since = getSinceDate();
   const mode  = HEADLESS ? 'headless' : 'headful';
   console.log(`\nLunchSync — syncing since ${since} (${mode})\n`);
+  if (DRY_RUN) console.log('★ DRY RUN — parsing & signing only; nothing is sent and the sync date is not advanced\n');
 
   // Ephemeral, in-memory browser — no profile is written to disk, so no bank
   // session, cookies, or saved-login data survive the run. CommBank ties auth
@@ -440,10 +357,11 @@ async function main() {
       const csv = await exportAccountCsv(page, accountName, since);
       if (!csv) { console.log(); continue; }
 
-      const existingIds   = await getExistingExternalIds(assetId, since);
-      const transactions  = parseCommBankCsv(csv, assetId, existingIds);
+      const transactions = parseCommBankCsv(csv, assetId);
 
-      if (transactions.length) {
+      if (DRY_RUN) {
+        previewTransactions(transactions, PREVIEW_LIMIT);
+      } else if (transactions.length) {
         await pushTransactions(transactions);
       } else {
         console.log('  → No new transactions');
@@ -451,8 +369,12 @@ async function main() {
       console.log();
     }
 
-    saveSyncTime();
-    console.log('✓  Sync complete');
+    if (DRY_RUN) {
+      console.log('✓  Dry run complete — nothing sent, sync date unchanged');
+    } else {
+      saveSyncTime();
+      console.log('✓  Sync complete');
+    }
 
   } catch (err) {
     console.error('\n✗  Sync failed:', err.message);
