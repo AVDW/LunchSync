@@ -23,6 +23,15 @@ const LAST_SYNC    = `${STATE_DIR}/last_sync.json`;
 const OVERLAP_DAYS = 5;     // re-fetch this many extra days to catch delayed postings
 const HEADLESS     = MANUAL_LOGIN ? false : process.env.HEADLESS === 'true';
 
+// Pause this many ms before every browser action so a headful run is followable
+// by eye. 0 = full speed. Set via SLOWMO=500 (or use `npm run sync:watch`).
+const SLOWMO       = Number(process.env.SLOWMO) || 0;
+
+// Ask Lunch Money to auto-categorise imports with your transaction rules. Default
+// on. Set APPLY_RULES=false to bypass — useful if a malformed rule (e.g. one
+// pointing at an archived category) makes the v2 insert endpoint 500.
+const APPLY_RULES  = process.env.APPLY_RULES !== 'false';
+
 // Dry run: parse + sign the transactions and print a preview, but send nothing
 // and do not advance the sync date. Trigger with `--dry-run` (npm run sync:dryrun).
 const DRY_RUN       = process.argv.includes('--dry-run');
@@ -55,6 +64,10 @@ if (!Object.keys(ACCOUNTS).length) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function getSinceDate() {
+  // Manual override for one-off backfills, e.g. SINCE=2026-03-14 npm run sync.
+  // Dedup pre-filtering makes re-pulling an overlapping range safe.
+  if (process.env.SINCE) return process.env.SINCE;
+
   if (existsSync(LAST_SYNC)) {
     const { lastSync } = JSON.parse(readFileSync(LAST_SYNC, 'utf8'));
     const d = new Date(lastSync);
@@ -81,25 +94,79 @@ const lmHeaders = {
   'Content-Type': 'application/json',
 };
 
+// Collect the external_ids already present for an account in [since, today].
+// We pre-filter against these before inserting: v2's server-side dedup throws a
+// 500 ("_transactions.filter is not a function") when certain already-imported
+// rows are re-sent, so the only safe path is to never re-send them.
+async function getExistingExternalIds(assetId, since) {
+  const ids = new Set();
+  const today = new Date().toISOString().slice(0, 10);
+  const limit = 500;
+  for (let offset = 0; ; ) {
+    const params = new URLSearchParams({
+      manual_account_id: String(assetId),
+      start_date: since,
+      end_date: today,
+      limit: String(limit),
+      offset: String(offset),
+    });
+    const res = await fetch(`${LM_API}/transactions?${params}`, { headers: lmHeaders });
+    if (!res.ok) throw new Error(`LM API error ${res.status}: ${await res.text()}`);
+    const { transactions = [], has_more } = await res.json();
+    for (const t of transactions) if (t.external_id) ids.add(t.external_id);
+    if (!has_more || transactions.length === 0) break;
+    offset += transactions.length;
+  }
+  return ids;
+}
+
+async function postTransactions(batch, applyRules) {
+  return fetch(`${LM_API}/transactions`, {
+    method: 'POST',
+    headers: lmHeaders,
+    body: JSON.stringify({ transactions: batch, apply_rules: applyRules }),
+  });
+}
+
 async function pushTransactions(transactions) {
   if (!transactions.length) return;
   // v2 deduplicates on (external_id, manual_account_id) server-side, so we can
   // safely re-send overlapping days — existing transactions come back in
-  // `skipped_duplicates` instead of being inserted again.
-  const res = await fetch(`${LM_API}/transactions`, {
-    method: 'POST',
-    headers: lmHeaders,
-    body: JSON.stringify({
-      transactions,
-      apply_rules: true,
-    }),
-  });
-  if (!res.ok) throw new Error(`LM API error ${res.status}: ${await res.text()}`);
-  const result = await res.json();
-  const inserted = result.transactions?.length ?? 0;
-  const skipped  = result.skipped_duplicates?.length ?? 0;
+  // `skipped_duplicates` instead of being inserted again. v2 also caps a single
+  // insert at 500, so send in chunks.
+  const CHUNK = 500;
+  let inserted = 0, skipped = 0, ruleFallback = false;
+
+  for (let i = 0; i < transactions.length; i += CHUNK) {
+    const batch = transactions.slice(i, i + CHUNK);
+
+    let res = await postTransactions(batch, APPLY_RULES);
+
+    // Lunch Money's v2 insert can 500 ("_transactions.filter is not a function")
+    // while applying a malformed rule (e.g. one pointing at an archived category).
+    // Retry the batch once WITHOUT rules so the import still lands — uncategorised,
+    // with a loud warning — rather than losing the whole account.
+    if (!res.ok && res.status === 500 && APPLY_RULES) {
+      ruleFallback = true;
+      res = await postTransactions(batch, false);
+    }
+
+    if (!res.ok) {
+      const body = await res.text();
+      // Dump the offending batch (downloads/ is gitignored) so the bad row is findable.
+      const dump = `${DL_DIR}/failed-batch-${Date.now()}.json`;
+      try { writeFileSync(dump, JSON.stringify(batch, null, 2)); } catch { /* best effort */ }
+      throw new Error(`LM API error ${res.status}: ${body} — batch dumped to ${dump}`);
+    }
+
+    const result = await res.json();
+    inserted += result.transactions?.length ?? 0;
+    skipped  += result.skipped_duplicates?.length ?? 0;
+  }
+
   console.log(`  → Sent ${transactions.length}, inserted ${inserted} new` +
-              (skipped ? `, skipped ${skipped} already-imported` : ''));
+              (skipped ? `, skipped ${skipped} already-imported` : '') +
+              (ruleFallback ? '  (⚠ apply_rules failed server-side — imported WITHOUT rules)' : ''));
 }
 
 // Print the first `limit` parsed transactions with their FINAL v2-signed amounts,
@@ -175,18 +242,28 @@ async function tryFill(page, selectors, value, timeout = 3_000) {
   return false;
 }
 
-// Pick smallest preset date range that covers the since date
-function getDateRangeValue(since) {
-  const days = Math.ceil((Date.now() - new Date(since).getTime()) / 86_400_000);
-  const presets = [
-    { value: '1', days: 7 },
-    { value: '2', days: 14 },
-    { value: '3', days: 30 },
-    { value: '4', days: 60 },
-    { value: '5', days: 90 },
-    { value: '6', days: 120 },
-  ];
-  return (presets.find(p => p.days >= days) ?? presets.at(-1)).value;
+// Return the first VISIBLE element matching a locator, or null. CBA renders the
+// export control more than once (inline + sticky footer) with only one visible,
+// so .first() can land on a hidden copy — we must pick the visible one explicitly.
+async function firstVisible(locator) {
+  const n = await locator.count().catch(() => 0);
+  for (let i = 0; i < n; i++) {
+    const el = locator.nth(i);
+    if (await el.isVisible().catch(() => false)) return el;
+  }
+  return null;
+}
+
+// CBA's card/mortgage advanced search ("Choose dates") only allows dates within
+// roughly the last 2 years and validates the From date against that bound — an
+// out-of-range value is rejected and silently yields "no transactions". Clamp the
+// start date to stay just inside the window (1-day margin for clock/boundary slack).
+function clampToCbaHistory(since) {
+  const min = new Date();
+  min.setFullYear(min.getFullYear() - 2);
+  min.setDate(min.getDate() + 1);
+  const minIso = min.toISOString().slice(0, 10);
+  return since < minIso ? minIso : since;
 }
 
 async function exportAccountCsv(page, accountName, since) {
@@ -223,31 +300,60 @@ async function exportAccountCsv(page, accountName, since) {
   mkdirSync(DL_DIR, { recursive: true });
 
   if (isCreditCard) {
-    // ── Credit card flow ──
+    // ── Credit card / mortgage flow (ASP.NET advanced search) ──
     await page.click('#cba_advanced_search_trigger', { timeout: 6_000 });
-    await page.locator('#ctl00_BodyPlaceHolder_ddlDateRange_field').waitFor({ state: 'visible', timeout: 6_000 });
 
-    // Select date range preset
-    await page.selectOption('#ctl00_BodyPlaceHolder_ddlDateRange_field', getDateRangeValue(since));
+    // Flip the date filter from the "Time period" presets to explicit "Choose dates".
+    // Clicking the label fires CBA's RadioSwitchCallBack, which reveals the From/To
+    // inputs (#choose_date_by_input) — so wait for the From field before filling.
+    await page.click('#ctl00_BodyPlaceHolder_radioSwitchDateRange_field_1_label', { timeout: 6_000 });
+    await page.locator('#ctl00_BodyPlaceHolder_fromCalTxtBox_field').waitFor({ state: 'visible', timeout: 6_000 });
 
-    // Search — ASP.NET postback, wait for results or "no transactions" message
+    const today    = new Date().toISOString().slice(0, 10);
+    const fromDate = clampToCbaHistory(since);   // keep inside CBA's ~2-year limit
+
+    // Fill the dd/mm/yyyy text boxes; Escape dismisses the jQuery-UI datepicker
+    // popover that opens on focus so it can't swallow the next interaction.
+    await page.fill('#ctl00_BodyPlaceHolder_fromCalTxtBox_field', toAusDate(fromDate));
+    await page.keyboard.press('Escape');
+    await page.fill('#ctl00_BodyPlaceHolder_toCalTxtBox_field', toAusDate(today));
+    await page.keyboard.press('Escape');
+
+    // Search — ASP.NET postback. A single waitFor() here is unreliable: the export
+    // selector can match multiple nodes (strict-mode throw) and the postback can
+    // re-render mid-wait (context destroyed) — both throw *immediately*, masquerading
+    // as a fast "timeout". So poll instead, with error-safe isVisible() on .first()
+    // locators. Prefer the export icon (results present); only trust "empty" once the
+    // no-results message has stayed visible for several consecutive polls with no icon.
     await page.click('#ctl00_BodyPlaceHolder_lbSearch');
-    await page.waitForLoadState('load');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('load').catch(() => {});
+    await page.waitForLoadState('networkidle').catch(() => {});
 
-    const gotResults = await Promise.race([
-      page.locator('.export:not(.hidden) a.icon-export').waitFor({ state: 'visible', timeout: 15_000 }).then(() => true),
-      page.locator('.divResultsMessage:not(.hidden)').waitFor({ state: 'visible', timeout: 15_000 }).then(() => false),
-    ]).catch(() => false);
+    const exportIcons = page.locator('.export a.icon-export');     // CBA renders >1
+    const noResults   = page.locator('.divResultsMessage');
+    const RESULTS_TIMEOUT = 60_000;
+    const EMPTY_CONFIRM   = 5;          // ~5 consecutive empty polls before trusting it
+    const deadline        = Date.now() + RESULTS_TIMEOUT;
 
-    if (!gotResults) {
-      console.log('  → No transactions in this date range');
+    let exportLink = null, emptyStreak = 0;
+    while (Date.now() < deadline) {
+      exportLink = await firstVisible(exportIcons);
+      if (exportLink) break;
+      emptyStreak = (await firstVisible(noResults)) ? emptyStreak + 1 : 0;
+      if (emptyStreak >= EMPTY_CONFIRM) break;
+      await page.waitForTimeout(1_000);
+    }
+
+    if (!exportLink) {
+      console.log(emptyStreak >= EMPTY_CONFIRM
+        ? '  → No transactions in this date range'
+        : `  ⚠ Results did not load within ${RESULTS_TIMEOUT / 1000}s — skipping this account`);
       await goHome(page);
       return null;
     }
 
-    // Open export panel
-    await page.locator('.export:not(.hidden) a.icon-export').click({ timeout: 6_000 });
+    // Open export panel (click the visible export control we just found)
+    await exportLink.click({ timeout: 6_000 });
     await page.waitForSelector('#ctl00_CustomFooterContentPlaceHolder_ddlExportType1_field', { timeout: 6_000 });
 
     // Select CSV format
@@ -326,7 +432,7 @@ async function main() {
 
   const since = getSinceDate();
   const mode  = HEADLESS ? 'headless' : 'headful';
-  console.log(`\nLunchSync — syncing since ${since} (${mode})\n`);
+  console.log(`\nLunchSync — syncing since ${since} (${mode}${APPLY_RULES ? '' : ', rules off'})\n`);
   if (DRY_RUN) console.log('★ DRY RUN — parsing & signing only; nothing is sent and the sync date is not advanced\n');
 
   // Ephemeral, in-memory browser — no profile is written to disk, so no bank
@@ -335,6 +441,7 @@ async function main() {
   // nothing but leftover crumbs. Every run logs in fresh.
   const browser = await chromium.launch({
     headless: HEADLESS,
+    slowMo: SLOWMO,
     args: ['--disable-blink-features=AutomationControlled'],
   });
 
@@ -352,25 +459,44 @@ async function main() {
       console.log('✓  Session active\n');
     }
 
+    let hadErrors = false;
     for (const [accountName, assetId] of Object.entries(ACCOUNTS)) {
       console.log(`[${accountName}]`);
-      const csv = await exportAccountCsv(page, accountName, since);
-      if (!csv) { console.log(); continue; }
+      try {
+        const csv = await exportAccountCsv(page, accountName, since);
+        if (!csv) { console.log(); continue; }
 
-      const transactions = parseCommBankCsv(csv, assetId);
+        const parsed = parseCommBankCsv(csv, assetId);
 
-      if (DRY_RUN) {
-        previewTransactions(transactions, PREVIEW_LIMIT);
-      } else if (transactions.length) {
-        await pushTransactions(transactions);
-      } else {
-        console.log('  → No new transactions');
+        if (DRY_RUN) {
+          previewTransactions(parsed, PREVIEW_LIMIT);
+        } else {
+          // Pre-filter against rows already in Lunch Money — re-sending them trips
+          // a v2 server-side dedup bug (500), so only POST genuinely new ones.
+          const existing = await getExistingExternalIds(assetId, since);
+          const toSend = parsed.filter(t => !existing.has(t.external_id));
+          const dupes  = parsed.length - toSend.length;
+          if (toSend.length) {
+            await pushTransactions(toSend);
+            if (dupes) console.log(`  (${dupes} already in Lunch Money, not re-sent)`);
+          } else {
+            console.log(`  → No new transactions${dupes ? ` (${dupes} already imported)` : ''}`);
+          }
+        }
+      } catch (err) {
+        // Keep going — one account's failure shouldn't abort the others.
+        hadErrors = true;
+        console.error(`  ✗ ${accountName} failed: ${err.message}`);
       }
       console.log();
     }
 
     if (DRY_RUN) {
       console.log('✓  Dry run complete — nothing sent, sync date unchanged');
+    } else if (hadErrors) {
+      // Don't advance the sync date, so failed accounts are retried in full next
+      // run (dedup makes re-sending the succeeded ones a no-op).
+      console.log('⚠  Sync finished with errors — sync date NOT advanced; rerun to retry the failed accounts');
     } else {
       saveSyncTime();
       console.log('✓  Sync complete');

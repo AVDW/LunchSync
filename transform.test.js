@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { toV2Amount, parseCommBankCsv } from './transform.js';
+import { toV2Amount, parseCommBankCsv, rawAmountFromExternalId } from './transform.js';
 
 // ── The sign convention, asserted directly on the helper ─────────────────────
 // CBA: money OUT = negative, money IN = positive.
@@ -63,6 +63,28 @@ test('the sign is flipped exactly once (parser output is already final)', () => 
   const [t] = parseCommBankCsv('Date,Amount,Description,Balance\n02/06/2026,2500.00,"SALARY",1.00', 1);
   assert.equal(Number(t.amount), -2500);             // correct, single flip
   assert.equal(toV2Amount(Number(t.amount)), 2500);  // a second flip would be wrong — proves we must not re-apply
+});
+
+// ── Recovering the raw amount from external_id (used by the sign-fix tool) ────
+
+test('rawAmountFromExternalId round-trips what parseCommBankCsv embedded', () => {
+  const [t] = parseCommBankCsv('Date,Amount,Description,Balance\n24/06/2026,-195.26,"COMMSEC SECURITI",10.00', 153188);
+  // recovered raw is the CBA value; flipping it gives the correct v2 amount
+  assert.equal(rawAmountFromExternalId(t.external_id), -195.26);
+  assert.equal(toV2Amount(rawAmountFromExternalId(t.external_id)), 195.26);
+});
+
+test('rawAmountFromExternalId handles negatives, integers and dashed payees', () => {
+  assert.equal(rawAmountFromExternalId('cba-153188-2026-06-24--195.26-Direct Debit COMMSEC'), -195.26);
+  assert.equal(rawAmountFromExternalId('cba-153188-2026-06-20-300-Transfer from xx5025'), 300);
+  assert.equal(rawAmountFromExternalId('cba-1-2026-06-24-45.5-7-Eleven Fuel'), 45.5); // payee contains a dash
+  assert.equal(rawAmountFromExternalId('cba-1-2026-06-24--4.5-CAFE-2'), -4.5);        // dedup suffix ignored
+});
+
+test('rawAmountFromExternalId returns null for non-LunchSync ids', () => {
+  assert.equal(rawAmountFromExternalId('plaid-abc-123'), null);
+  assert.equal(rawAmountFromExternalId(null), null);
+  assert.equal(rawAmountFromExternalId(''), null);
 });
 
 test('duplicate same-day/same-amount rows get distinct external_ids', () => {

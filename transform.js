@@ -74,6 +74,16 @@ export function toV2Amount(cbaAmount) {
   return v2 === 0 ? 0 : v2; // normalise -0 → 0 so we never emit "-0"
 }
 
+// Recover the raw (CBA-signed) amount embedded in an external_id produced by
+// parseCommBankCsv. Format: `cba-<assetId>-<YYYY-MM-DD>-<rawAmount>-<description>[-<n>]`.
+// Returns the raw amount as a number, or null if the id isn't ours / unparseable.
+// Used by the one-off sign-fix tool to recompute the correct v2 amount for rows
+// already in Lunch Money, without re-fetching the bank.
+export function rawAmountFromExternalId(externalId) {
+  const m = /^cba-\d+-\d{4}-\d{2}-\d{2}-(-?\d+(?:\.\d+)?)-/.exec(externalId || '');
+  return m ? parseFloat(m[1]) : null;
+}
+
 // CommBank CSV columns: Date, Amount, Description, Balance  (dates DD/MM/YYYY)
 //
 // Returns Lunch Money v2 insert objects. `amount` is already v2-signed via

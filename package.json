@@ -5,7 +5,10 @@
   "scripts": {
     "sync": "node sync.js",
     "sync:headless": "HEADLESS=true node sync.js",
+    "sync:watch": "SLOWMO=600 node sync.js",
     "sync:dryrun": "node sync.js --dry-run",
+    "fix:signs": "node fix-signs.js",
+    "fix:signs:apply": "node fix-signs.js --apply",
     "test": "node --test",
     "postinstall": "npx playwright install"
   },
