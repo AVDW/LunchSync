@@ -26,7 +26,7 @@ Let's get the trust thing out of the way because it's a banking password and you
 
 **Nothing secret ever gets shared by accident.** The project is set up so that your password file, downloaded statements and logs are all *excluded* from being copied or uploaded anywhere. If you (or I) ever share the code, your secrets stay behind and remain safe.
 
-**You can read the whole thing.** It's about 470 lines in one file (`sync.js`). It's not obfuscated, it's not minified, there's no mystery binary. If you know someone technical, hand it to them and ask "is this sketchy?", the answer will be no.
+**You can read the whole thing.** It's around 500 lines across two small, plain files (`sync.js` does the browser clicking, `transform.js` does the number-crunching) plus a test file. It's not obfuscated, it's not minified, there's no mystery binary. If you know someone technical, hand it to them and ask "is this sketchy?", the answer will be no.
 
 > *If you're beyond believing that this won't take all your data then this probably isn't for you and that's a completely sane place to be. Go forth and export and copy-paste your CSVs by hand with my blessing.*
 
@@ -101,6 +101,13 @@ npm run sync:headless
 ```bash
 npm run sync:dryrun
 ```
+
+**Want to watch it work?** Same as a normal sync but slowed right down so you can follow every click with your own eyes. Handy the first time, or whenever something looks off and you want to see where it gets stuck.
+
+```bash
+npm run sync:watch
+```
+
 ---
 
 ## "Do I have to log in every time?"
@@ -115,13 +122,43 @@ Not really and that's CommBank's doing, not mine. Because every run needs a fres
 
 ---
 
+## A few extra controls (only if you need them)
+
+All optional. The everyday flow above is all most people ever touch.
+
+- **Grab an older range / fill a gap.** It normally looks back 3 months. If you spot a hole or want history from further back, give it a start date and it'll fetch from there to today:
+  ```bash
+  SINCE=2026-03-15 npm run sync
+  ```
+  It rechecks the whole range but only adds what's actually missing, it never doubles up rows it already has. One catch though, don't start it *earlier* than transactions you added some other way (e.g. by hand), or you'll end up with two copies of those days.
+
+- **Skip auto-categorising.** By default it asks Lunch Money to apply your category rules as it imports. If a broken rule ever makes an import choke, turn rules off for a run:
+  ```bash
+  APPLY_RULES=false npm run sync
+  ```
+
+- **Fix wrong-direction amounts already in Lunch Money.** If some older imports landed with their signs flipped (money in showing as money out), this repairs them *in place*  your categories and notes stay put. It shows you exactly what it'll change first, and only writes when you tell it to:
+  ```bash
+  npm run fix:signs         # preview only, changes nothing
+  npm run fix:signs:apply   # actually apply the fixes
+  ```
+
+- **Run the tests.** Confirms the money-in / money-out maths is right:
+  ```bash
+  npm test
+  ```
+
+---
+
 ## When something breaks
 
 It's a script poking at a bank website and bank websites change their layout sometimes. If a sync fails:
 
-1. Run the visible version (`npm run sync`) and watch what the browser does, you'll usually spot where it got stuck.
+1. Run the visible version (`npm run sync`, or `npm run sync:watch` to slow it down) and watch what the browser does, you'll usually spot where it got stuck.
 2. The error messages try to be helpful and tell you what to check (wrong account name, login expired, etc).
-3. If amounts ever show up backwards (money in looks like money out), do a `npm run sync:dryrun` first to confirm the signs, then open an issue — the sign conversion lives in one spot (`toV2Amount` in `transform.js`) and is covered by tests, so it's an easy fix.
+3. If amounts ever show up backwards (money in looks like money out), do a `npm run sync:dryrun` to confirm, then `npm run fix:signs` to repair any already in Lunch Money. The sign conversion lives in one spot (`toV2Amount` in `transform.js`) and is covered by tests.
+4. Missing a chunk of older transactions? It only reaches back 3 months by default, so anything older or a gap from before you started using this won't appear on its own. Backfill it with `SINCE=YYYY-MM-DD npm run sync` (see the knobs above).
+5. An import fails with a server error mentioning rules? One of your Lunch Money category rules is likely pointing at a deleted category. Either fix it in Settings → Rules, or run with `APPLY_RULES=false` to get the data in without categorising.
 
 ---
 
